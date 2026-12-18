@@ -13,6 +13,10 @@
 \usetikzlibrary{arrows.meta,positioning,shapes.geometric}
 \usepackage{cite}
 \usepackage[hidelinks]{hyperref}
+\hypersetup{
+  pdftitle={SpecTx: A Speculative Transaction Engine with Typed Reversibility Contracts and Crash-Safe Sagas for Side-Effecting AI Agents},
+  pdfauthor={Sushovan Mandal}
+}
 
 \definecolor{codebg}{RGB}{247,248,250}
 \definecolor{codeborder}{RGB}{210,214,220}
@@ -60,12 +64,12 @@ Language-model agents built on reasoning-and-acting loops~\cite{yao2023react,sch
 
 Despite this shift toward multi-tier state mutation, agent runtimes still treat tool execution as an unguarded sequence of eager remote procedure calls. In production environments, this eager model fails under three recurring operational faults:
 \begin{enumerate}
-  \item \textbf{Mid-run hallucinations}: An agent emits a syntactically valid but semantically destructive mutation partway through a plan---such as an overdraft SQL update, a missing \texttt{WHERE} predicate deleting extra rows, a malformed JSON configuration file, an over-budget payment payload, or an unauthorized irreversible API call. Because earlier steps already mutated production, aborting late leaves corrupted state.
+  \item \textbf{Mid-run hallucinations}: An agent emits a syntactically valid but semantically destructive mutation partway through a plan, such as an overdraft SQL update, a missing \texttt{WHERE} predicate deleting extra rows, a malformed JSON configuration file, an over-budget payment payload, or an unauthorized irreversible API call. Because earlier steps already mutated production, aborting late leaves corrupted state.
   \item \textbf{Tool timeouts}: A downstream external API times out after earlier database writes, file edits, and upstream HTTP calls have already committed. Simple retries handle transient faults but cannot heal terminal timeouts, leaving cross-tier inconsistency.
   \item \textbf{Abrupt process crashes}: If the agent runtime process is killed (\texttt{SIGKILL}, OOM, container eviction) mid-commit, any in-memory compensation stack is lost, stranding already-dispatched external side effects as permanent residue.
 \end{enumerate}
 
-Classical ACID transactions~\cite{gray1978notes,mohan1992aries} solve atomicity inside a single database engine, while distributed commit protocols~\cite{lampson1979crash} require all participants to implement two-phase prepare locks---an assumption violated by third-party SaaS HTTP APIs and local Git working trees~\cite{helland2007life}. Conversely, application-level sagas~\cite{garciamolina1987sagas} provide compensating actions for external APIs but neither isolate speculative local mutations before verification nor survive coordinator crashes without durable logging.
+Classical ACID transactions~\cite{gray1978notes,mohan1992aries} solve atomicity inside a single database engine, while distributed commit protocols~\cite{lampson1979crash} require all participants to implement two-phase prepare locks, an assumption violated by third-party SaaS HTTP APIs and local Git working trees~\cite{helland2007life}. Conversely, application-level sagas~\cite{garciamolina1987sagas} provide compensating actions for external APIs but neither isolate speculative local mutations before verification nor survive coordinator crashes without durable logging.
 
 \paragraph{Key Insight.}
 An agent execution plan spans \emph{heterogeneous} side-effect tiers: local stores (databases, filesystems) support copy-on-write (CoW) speculative isolation and atomic commit, whereas external HTTP endpoints require deferred staging, idempotency enforcement, and durable saga compensation. By unifying CoW shadow dry-runs~\cite{nightingale2005speculator} with typed reversibility contracts and WAL-backed sagas, an agent runtime can verify post-conditions \emph{before} mutating production and recover deterministically from crashes during commit.
@@ -182,7 +186,7 @@ Execution proceeds in four phases:
 \begin{enumerate}
   \item \textbf{Phase 0 (Contract Admission)}: Validate every step against \texttt{ContractRegistry}. Violations fail fast before any WAL write or sandbox creation.
   \item \textbf{Phase 1 (\texttt{PREPARING})}: Write the transaction record and \texttt{STAGED} step entries to WAL. Open CoW shadow sandboxes for all adapters referenced by the plan and execute every step strictly inside shadow state.
-  \item \textbf{Phase 2 (\texttt{VERIFYING})}: Evaluate all declarative post-conditions (\texttt{PostCondition}) across shadow DuckDB tables, shadow filesystem diffs/files, and staged HTTP request buffers. If any assertion fails, transition to \texttt{ABORTING} $\rightarrow$ \texttt{ABORTED} and discard all shadows---leaving production completely untouched.
+  \item \textbf{Phase 2 (\texttt{VERIFYING})}: Evaluate all declarative post-conditions (\texttt{PostCondition}) across shadow DuckDB tables, shadow filesystem diffs/files, and staged HTTP request buffers. If any assertion fails, transition to \texttt{ABORTING} $\rightarrow$ \texttt{ABORTED} and discard all shadows, leaving production completely untouched.
   \item \textbf{Phase 3 (\texttt{COMMITTING})}: Commit adapters in deterministic order: first dispatch staged external HTTP requests one by one (recording \texttt{DISPATCHED} $\rightarrow$ \texttt{COMMITTED} with live responses in WAL), then atomically swap the DuckDB shadow file, then atomically apply the filesystem shadow diff, and finally mark the transaction \texttt{COMMITTED}.
 \end{enumerate}
 
@@ -193,7 +197,7 @@ External HTTP endpoints are the most failure-prone participants (subject to time
 \begin{itemize}
   \item \textbf{DuckDB Shadow (\texttt{DuckDBShadowSandbox})}: Checkpoints the production DuckDB~\cite{raasveldt2019duckdb} file, copies it into an isolated shadow directory, executes all SQL steps and verification queries on the shadow connection, and commits via checkpoint + same-filesystem atomic \texttt{os.replace}. Aborting simply closes the shadow connection and deletes the shadow directory.
   \item \textbf{PostgreSQL Shadow (\texttt{PostgresShadowSandbox})}: Clones the production database via \texttt{CREATE DATABASE <shadow> WITH TEMPLATE <prod>}, executes speculative statements and SQL post-conditions on the clone, replays verified statements inside a single \texttt{BEGIN...COMMIT} block on production upon commit, and drops the clone via \texttt{DROP DATABASE ... WITH (FORCE)}.
-  \item \textbf{Filesystem / Git-Worktree Shadow (\texttt{FSShadowSandbox})}: Supports explicit strategy selection (\texttt{auto}, \texttt{git\_worktree}, \texttt{overlayfs}, \texttt{copy}). For Git repositories, it creates a detached worktree (\texttt{git worktree add --detach}), syncs any dirty baseline files, guards against path traversal, computes a structural \texttt{FSDiff} (\texttt{created}, \texttt{modified}, \texttt{deleted}), applies changed files via atomic temp-file \texttt{os.replace} on commit, and cleans up with \texttt{git worktree remove --force} followed by \texttt{git worktree prune}. Non-Git paths seamlessly fall back to isolated directory snapshots without requiring root privileges.
+  \item \textbf{Filesystem / Git-Worktree Shadow (\texttt{FSShadowSandbox})}: Supports explicit strategy selection (\texttt{auto}, \texttt{git\_worktree}, \texttt{overlayfs}, \texttt{copy}). For Git repositories, it creates a detached worktree (\texttt{git worktree add --detach}), syncs any dirty baseline files, guards against path traversal, computes a structural \texttt{FSDiff} (\texttt{created}, \texttt{modified}, \texttt{deleted}), applies changed files via atomic temp-file \texttt{os.replace} on commit, and cleans up with \texttt{git worktree remove --force} followed by \texttt{git worktree prune}. Non-Git paths automatically fall back to isolated directory snapshots without requiring root privileges.
   \item \textbf{Staged HTTP Adapter (\texttt{HttpShadowAdapter})}: Never touches the network during \texttt{PREPARING}. Instead, it validates the tool's idempotency key, appends a \texttt{StagedHttpRequest} to an in-memory buffer, and returns a dry-run preview. Pre-commit invariants inspect the full staged buffer (e.g., total payout cap, unique idempotency keys) before a single live request is sent.
 \end{itemize}
 
@@ -360,7 +364,7 @@ Figure~\ref{fig:latency} breaks down clean-run latency and recovery latency by d
 
 Across all 32 clean workflows, \texttt{SpecTx-SPVC} adds \textbf{+13.46\,ms} at median (+76.4\% relative to local in-process baselines) and \textbf{+4.90\,ms} at p95 (58.42\,ms vs.\ 53.52\,ms). In real agent deployments where a single LLM reasoning turn takes 500--3,000\,ms, a 13.5\,ms transactional safety overhead represents less than 1--3\% of end-to-end turn latency.
 
-On faulty runs, \texttt{SpecTx-SPVC} achieves a \textbf{2.27\,ms} median recovery latency (p95 50.82\,ms, p99 52.63\,ms). Notably, cold-start crash recovery (\texttt{process\_crash}) completes in a median of \textbf{1.49\,ms}, while \texttt{tool\_timeout} recovery completes in \textbf{6.84\,ms} median; the higher tail (50.82\,ms p95) comes from \texttt{mid\_run\_hallucination} runs in DuckDB/hybrid domains where the reported abort time includes full shadow preparation and invariant evaluation prior to discard.
+On faulty runs, \texttt{SpecTx-SPVC} achieves a \textbf{2.27\,ms} median recovery latency (p95 50.82\,ms, p99 52.63\,ms). In particular, cold-start crash recovery (\texttt{process\_crash}) completes in a median of \textbf{1.49\,ms}, while \texttt{tool\_timeout} recovery completes in \textbf{6.84\,ms} median; the higher tail (50.82\,ms p95) comes from \texttt{mid\_run\_hallucination} runs in DuckDB/hybrid domains where the reported abort time includes full shadow preparation and invariant evaluation prior to discard.
 
 \begin{figure*}[t]
   \centering
@@ -391,7 +395,7 @@ Classic database transaction theory~\cite{gray1978notes}, two-phase commit~\cite
 Speculator~\cite{nightingale2005speculator} demonstrated that speculative execution over copy-on-write state can mask distributed file-system latency while rolling back cleanly on mis-speculation. SpecTx applies speculative isolation to a different hazard: shielding production databases, repositories, and external APIs from probabilistic LLM planner hallucinations before verification.
 
 \paragraph{Tool-Using AI Agents.}
-ReAct~\cite{yao2023react} and Toolformer~\cite{schick2023toolformer} popularized interleaving language-model reasoning with external tool invocations. However, standard agent frameworks lack typed reversibility contracts, multi-adapter CoW dry-runs, and crash-durable compensation logs---the exact systems gap addressed by SpecTx.
+ReAct~\cite{yao2023react} and Toolformer~\cite{schick2023toolformer} popularized interleaving language-model reasoning with external tool invocations. However, standard agent frameworks lack typed reversibility contracts, multi-adapter CoW dry-runs, and crash-durable compensation logs, the exact systems gap addressed by SpecTx.
 
 \section{Conclusion}
 \label{sec:conclusion}
