@@ -8,6 +8,7 @@ import subprocess
 import tempfile
 from dataclasses import dataclass, field
 from pathlib import Path
+from typing import Literal
 
 from spectx.contracts import PostCondition, VerificationResult
 
@@ -41,11 +42,19 @@ def _snapshot_files(root: Path) -> dict[str, bytes]:
 class FSShadowSandbox:
     """Shadow filesystem sandbox supporting git worktrees and directory snapshots."""
 
-    def __init__(self, prod_dir: str | Path, shadow_root: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        prod_dir: str | Path,
+        shadow_root: str | Path | None = None,
+        *,
+        strategy: Literal["auto", "git_worktree", "overlayfs", "copy"] = "auto",
+    ) -> None:
         self.prod_dir = Path(prod_dir).resolve()
         self.shadow_root = Path(shadow_root).resolve() if shadow_root else self.prod_dir.parent
+        self.strategy = strategy
         self._shadow_dir: Path | None = None
         self._is_git_worktree: bool = False
+        self._active_strategy: str | None = None
         self._baseline: dict[str, bytes] = {}
 
     @property
@@ -59,6 +68,13 @@ class FSShadowSandbox:
     @property
     def uses_git_worktree(self) -> bool:
         return self._is_git_worktree
+
+    @property
+    def active_strategy(self) -> str | None:
+        return self._active_strategy
+
+    def _can_use_overlayfs(self) -> bool:
+        return os.geteuid() == 0 and Path("/proc/filesystems").exists() and "overlay" in Path("/proc/filesystems").read_text(encoding="utf-8")
 
     def _can_use_git_worktree(self) -> bool:
         if not (self.prod_dir / ".git").exists():
@@ -84,7 +100,10 @@ class FSShadowSandbox:
         )
         target = shadow_parent / "worktree"
 
-        if self._can_use_git_worktree():
+        use_worktree = self.strategy == "git_worktree" or (
+            self.strategy in ("auto", "overlayfs") and self._can_use_git_worktree()
+        )
+        if use_worktree and self._can_use_git_worktree():
             res = subprocess.run(
                 [
                     "git",
@@ -102,12 +121,14 @@ class FSShadowSandbox:
             )
             if res.returncode == 0:
                 self._is_git_worktree = True
+                self._active_strategy = "git_worktree"
                 self._shadow_dir = target
                 # Sync any dirty/untracked files from prod_dir into shadow worktree.
                 self._sync_baseline_into_shadow()
                 return self._shadow_dir
 
         self._is_git_worktree = False
+        self._active_strategy = "copy"
         shutil.copytree(
             self.prod_dir,
             target,
@@ -246,4 +267,5 @@ class FSShadowSandbox:
             )
         self._shadow_dir = None
         self._is_git_worktree = False
+        self._active_strategy = None
         self._baseline = {}

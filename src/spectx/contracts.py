@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+from pathlib import Path
 from typing import Any, Callable
 
 
@@ -307,4 +308,65 @@ class ContractRegistry:
         registry = cls()
         for entry in manifest.get("tools", []):
             registry.register(ToolContract.from_dict(entry))
+        return registry
+
+    def to_mcp_manifest(self, path: str | Path | None = None) -> dict[str, Any]:
+        """Serialize registry to an MCP-compatible JSON manifest with x-spectx metadata."""
+        import json
+        from pathlib import Path as _Path
+
+        manifest = {
+            "schema_version": "spectx-mcp-manifest/v1",
+            "tools": [
+                {
+                    "name": c.name,
+                    "description": c.description,
+                    "x-spectx": {
+                        "adapter": c.adapter,
+                        "reversibility": c.reversibility.value,
+                        "side_effect_tier": c.side_effect_tier.value,
+                        "idempotent": c.idempotent,
+                        "idempotency_key_field": c.idempotency_key_field,
+                        "compensation_tool": c.compensation_tool,
+                        "compensation_arg_map": dict(c.compensation_arg_map),
+                    },
+                }
+                for c in self._contracts.values()
+            ],
+        }
+        if path is not None:
+            out = _Path(path)
+            out.parent.mkdir(parents=True, exist_ok=True)
+            out.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
+        return manifest
+
+    @classmethod
+    def from_mcp_manifest(cls, source: str | Path | dict[str, Any]) -> ContractRegistry:
+        """Load and validate a typed MCP tool manifest from a dict or JSON file path."""
+        import json
+        from pathlib import Path as _Path
+
+        if isinstance(source, (str, _Path)):
+            data = json.loads(_Path(source).read_text(encoding="utf-8"))
+        else:
+            data = source
+
+        if not isinstance(data, dict) or "tools" not in data:
+            raise ContractViolationError("MCP manifest must be an object containing a 'tools' list")
+
+        registry = cls()
+        for entry in data["tools"]:
+            meta = entry.get("x-spectx", entry)
+            merged = {
+                "name": entry["name"],
+                "description": entry.get("description", meta.get("description", "")),
+                "adapter": meta["adapter"],
+                "reversibility": meta["reversibility"],
+                "side_effect_tier": meta["side_effect_tier"],
+                "idempotent": meta.get("idempotent", False),
+                "idempotency_key_field": meta.get("idempotency_key_field"),
+                "compensation_tool": meta.get("compensation_tool"),
+                "compensation_arg_map": meta.get("compensation_arg_map", {}),
+            }
+            registry.register(ToolContract.from_dict(merged))
         return registry

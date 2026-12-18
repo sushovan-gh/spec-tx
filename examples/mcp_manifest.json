@@ -1,0 +1,102 @@
+{
+  "schema_version": "spectx-mcp-manifest/v1",
+  "tools": [
+    {
+      "name": "sql_exec",
+      "description": "Execute a SQL statement inside the copy-on-write DuckDB shadow sandbox.",
+      "x-spectx": {
+        "adapter": "duckdb",
+        "reversibility": "reversible",
+        "side_effect_tier": "tier1_local_reversible",
+        "idempotent": false,
+        "idempotency_key_field": null,
+        "compensation_tool": null,
+        "compensation_arg_map": {}
+      }
+    },
+    {
+      "name": "fs_write",
+      "description": "Write or update a file inside the detached git-worktree shadow sandbox.",
+      "x-spectx": {
+        "adapter": "fs",
+        "reversibility": "reversible",
+        "side_effect_tier": "tier1_local_reversible",
+        "idempotent": true,
+        "idempotency_key_field": null,
+        "compensation_tool": null,
+        "compensation_arg_map": {}
+      }
+    },
+    {
+      "name": "reserve_inventory",
+      "description": "Reserve SKU units via external inventory API with idempotency key.",
+      "x-spectx": {
+        "adapter": "http",
+        "reversibility": "compensable",
+        "side_effect_tier": "tier2_external_compensable",
+        "idempotent": true,
+        "idempotency_key_field": "req_id",
+        "compensation_tool": "release_inventory",
+        "compensation_arg_map": {
+          "reservation_id": "result.reservation_id",
+          "sku": "args.sku"
+        }
+      }
+    },
+    {
+      "name": "release_inventory",
+      "description": "Release a previously reserved inventory hold.",
+      "x-spectx": {
+        "adapter": "http",
+        "reversibility": "reversible",
+        "side_effect_tier": "tier2_external_compensable",
+        "idempotent": true,
+        "idempotency_key_field": null,
+        "compensation_tool": null,
+        "compensation_arg_map": {}
+      }
+    },
+    {
+      "name": "charge_payment",
+      "description": "Capture payment via external gateway with idempotency key.",
+      "x-spectx": {
+        "adapter": "http",
+        "reversibility": "compensable",
+        "side_effect_tier": "tier2_external_compensable",
+        "idempotent": true,
+        "idempotency_key_field": "req_id",
+        "compensation_tool": "refund_payment",
+        "compensation_arg_map": {
+          "charge_id": "result.charge_id",
+          "reason": "const:saga_rollback"
+        }
+      }
+    },
+    {
+      "name": "refund_payment",
+      "description": "Refund a captured payment transaction.",
+      "x-spectx": {
+        "adapter": "http",
+        "reversibility": "reversible",
+        "side_effect_tier": "tier2_external_compensable",
+        "idempotent": true,
+        "idempotency_key_field": null,
+        "compensation_tool": null,
+        "compensation_arg_map": {}
+      }
+    },
+    {
+      "name": "send_external_notice",
+      "description": "Irreversible outbound notification blocked by default policy.",
+      "x-spectx": {
+        "adapter": "http",
+        "reversibility": "irreversible",
+        "side_effect_tier": "tier3_external_irreversible",
+        "idempotent": false,
+        "idempotency_key_field": null,
+        "compensation_tool": null,
+        "compensation_arg_map": {}
+      }
+    }
+  ]
+}

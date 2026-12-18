@@ -8,6 +8,11 @@ from spectx.sandbox.http_shadow import (
     MockHttpTransport,
     StagedHttpRequest,
 )
+from spectx.sandbox.postgres_shadow import (
+    PostgresCommandRunner,
+    PostgresShadowSandbox,
+    PsqlCommandRunner,
+)
 
 __all__ = [
     "DuckDBShadowSandbox",
@@ -16,5 +21,8 @@ __all__ = [
     "HttpShadowAdapter",
     "HttpTransport",
     "MockHttpTransport",
+    "PostgresCommandRunner",
+    "PostgresShadowSandbox",
+    "PsqlCommandRunner",
     "StagedHttpRequest",
 ]
