@@ -1,0 +1,29 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "spectx"
+version = "0.1.0"
+description = "Speculative Transaction Engine providing shadow dry-runs, typed reversibility contracts, and crash-safe sagas for side-effecting AI agents."
+readme = "README.md"
+requires-python = ">=3.11"
+license = { text = "MIT" }
+authors = [
+  { name = "Sushovan Mandal" }
+]
+dependencies = [
+  "duckdb>=1.1.0",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.0.0",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/spectx"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
