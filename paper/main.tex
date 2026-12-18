@@ -1,0 +1,404 @@
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[margin=0.78in]{geometry}
+\usepackage[T1]{fontenc}
+\usepackage{times}
+\usepackage[expansion=false]{microtype}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{listings}
+\usepackage{tikz}
+\usetikzlibrary{arrows.meta,positioning,shapes.geometric}
+\usepackage{cite}
+\usepackage[hidelinks]{hyperref}
+
+\definecolor{codebg}{RGB}{247,248,250}
+\definecolor{codeborder}{RGB}{210,214,220}
+\definecolor{accentblue}{RGB}{32,96,158}
+\definecolor{accentgreen}{RGB}{30,132,73}
+\definecolor{accentred}{RGB}{176,58,46}
+
+\lstset{
+  backgroundcolor=\color{codebg},
+  frame=single,
+  rulecolor=\color{codeborder},
+  basicstyle=\ttfamily\scriptsize,
+  breaklines=true,
+  columns=fullflexible,
+  keepspaces=true,
+  aboveskip=6pt,
+  belowskip=6pt
+}
+
+\title{\textbf{SpecTx: A Speculative Transaction Engine with Typed Reversibility Contracts and Crash-Safe Sagas for Side-Effecting AI Agents}}
+
+\author{
+  \textbf{Sushovan Mandal}\\
+  Independent Researcher\\
+  \texttt{122655209+sushovan-gh@users.noreply.github.com}
+}
+
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Tool-using AI agents increasingly execute multi-step workflows that mutate relational databases, source repositories, and external REST APIs. Existing agent runtimes dispatch tool calls eagerly against production state. When a mid-run hallucination emits an invariant-violating mutation, a downstream tool times out, or the coordinator process crashes mid-plan, eager execution leaves silent production corruption and unrecoverable partial side effects.
+
+We present \textbf{SpecTx}, a \emph{Speculative Prepare-Verify-Commit (SPVC)} transaction engine for side-effecting agents. SpecTx combines three mechanisms: (1)~\emph{typed reversibility and idempotency contracts} serialized as MCP-compatible manifests that classify tools into \texttt{reversible}, \texttt{compensable}, and \texttt{irreversible} across ordered blast-radius tiers; (2)~\emph{copy-on-write shadow sandboxes} spanning DuckDB snapshots, PostgreSQL template clones, detached Git worktrees, and staged HTTP buffers that allow full speculative execution and declarative pre-commit invariant verification without mutating production; and (3)~a \emph{durable SQLite Write-Ahead Log} (\texttt{PRAGMA synchronous=FULL}) paired with a cold-start \texttt{RecoveryDaemon} that executes idempotent reverse-order saga compensation after mid-commit failures or abrupt process crashes.
+
+We evaluate SpecTx on \textsc{Faulty-SideEffect-Bench}, a reproducible suite of 128 multi-step workflows across four domains and four fault regimes (512 total runs comparing \texttt{Direct-Exec}, \texttt{Retry-Only}, \texttt{Naive-Saga}, and \texttt{SpecTx-SPVC}). Across all 512 runs, \texttt{SpecTx-SPVC} reduces Production Corruption Rate (PCR) from 75.0\% (\texttt{Direct-Exec}) and 68.8\% (\texttt{Retry-Only}, \texttt{Naive-Saga}) to \textbf{0.0\%}, reduces Unrecoverable Residue Rate (URR) from 91.7\%--100.0\% to \textbf{0.0\%}, and intercepts \textbf{100.0\%} of mid-run hallucinations before any production mutation occurs. These guarantees incur a modest clean-run median speculation overhead of \textbf{+13.46\,ms} (31.07\,ms vs.\ 17.61\,ms; +4.90\,ms at p95) and achieve \textbf{2.27\,ms} median recovery latency (\textbf{1.49\,ms} median for cold-start crash recovery).
+\end{abstract}
+
+\section{Introduction}
+\label{sec:intro}
+
+Language-model agents built on reasoning-and-acting loops~\cite{yao2023react,schick2023toolformer} have moved rapidly from read-only question answering to autonomous execution over operational systems. A single agent workflow now routinely updates ledger or inventory tables in a relational database, edits configuration and source files in a Git repository, and invokes external HTTP services for inventory reservation, payment capture, and fulfillment.
+
+Despite this shift toward multi-tier state mutation, agent runtimes still treat tool execution as an unguarded sequence of eager remote procedure calls. In production environments, this eager model fails under three recurring operational faults:
+\begin{enumerate}
+  \item \textbf{Mid-run hallucinations}: An agent emits a syntactically valid but semantically destructive mutation partway through a plan---such as an overdraft SQL update, a missing \texttt{WHERE} predicate deleting extra rows, a malformed JSON configuration file, an over-budget payment payload, or an unauthorized irreversible API call. Because earlier steps already mutated production, aborting late leaves corrupted state.
+  \item \textbf{Tool timeouts}: A downstream external API times out after earlier database writes, file edits, and upstream HTTP calls have already committed. Simple retries handle transient faults but cannot heal terminal timeouts, leaving cross-tier inconsistency.
+  \item \textbf{Abrupt process crashes}: If the agent runtime process is killed (\texttt{SIGKILL}, OOM, container eviction) mid-commit, any in-memory compensation stack is lost, stranding already-dispatched external side effects as permanent residue.
+\end{enumerate}
+
+Classical ACID transactions~\cite{gray1978notes,mohan1992aries} solve atomicity inside a single database engine, while distributed commit protocols~\cite{lampson1979crash} require all participants to implement two-phase prepare locks---an assumption violated by third-party SaaS HTTP APIs and local Git working trees~\cite{helland2007life}. Conversely, application-level sagas~\cite{garciamolina1987sagas} provide compensating actions for external APIs but neither isolate speculative local mutations before verification nor survive coordinator crashes without durable logging.
+
+\paragraph{Key Insight.}
+An agent execution plan spans \emph{heterogeneous} side-effect tiers: local stores (databases, filesystems) support copy-on-write (CoW) speculative isolation and atomic commit, whereas external HTTP endpoints require deferred staging, idempotency enforcement, and durable saga compensation. By unifying CoW shadow dry-runs~\cite{nightingale2005speculator} with typed reversibility contracts and WAL-backed sagas, an agent runtime can verify post-conditions \emph{before} mutating production and recover deterministically from crashes during commit.
+
+\paragraph{Contributions.}
+This paper makes four concrete contributions:
+\begin{itemize}
+  \item \textbf{Typed MCP Reversibility Contracts (\S\ref{sec:contracts})}: A formal contract model classifying tools by reversibility (\texttt{reversible}, \texttt{compensable}, \texttt{irreversible}), blast-radius tier, idempotency key field, and declarative compensation argument mappings, serialized in an MCP-compatible JSON manifest.
+  \item \textbf{Speculative Prepare-Verify-Commit Runtime (\S\ref{sec:spvc})}: The \texttt{SpecTx} engine coordinating CoW shadow sandboxes for DuckDB, PostgreSQL, Git-worktree/directory filesystems, and staged HTTP adapters, backed by a fsync-durable SQLite WAL and cold-start \texttt{RecoveryDaemon}.
+  \item \textbf{Open-Source Implementation (\S\ref{sec:impl})}: A clean, self-contained Python runtime (\texttt{spectx}, 2,137 LOC) with reusable pre-commit invariant helpers and 18 unit/integration tests.
+  \item \textbf{\textsc{Faulty-SideEffect-Bench} (\S\ref{sec:eval})}: A deterministic 128-workflow benchmark (512 runs across 4 domains, 4 fault regimes, and 4 baselines) measuring real Production Corruption Rate, Unrecoverable Residue Rate, Hallucination Interception Rate, speculation overhead, and recovery latency.
+\end{itemize}
+
+\section{Threat Model and Failure Taxonomy}
+\label{sec:threat}
+
+We consider a single-coordinator agent runtime executing a multi-step plan $P = (\text{tx\_id}, [s_0, \dots, s_{k-1}], [v_0, \dots, v_{m-1}])$, where each step $s_i$ invokes a registered tool over one of three resource domains: a relational database (DuckDB or PostgreSQL), a local filesystem/Git repository, or an external HTTP API. Each $v_j$ is a declarative pre-commit post-condition over shadow state.
+
+We model three non-Byzantine operational fault classes:
+\begin{enumerate}
+  \item \textbf{Mid-Run Hallucinations}: The planner generates steps that violate domain invariants (e.g., negative account balance, non-conservation of funds, invalid JSON schema, budget overrun) or attempt an unauthorized irreversible action.
+  \item \textbf{Tool Timeouts}: A tool invocation raises \texttt{TimeoutError} partway through execution. A subset of timeouts are \emph{transient} (succeeding on retry) while the remainder are \emph{terminal}.
+  \item \textbf{Process Crashes}: The coordinator terminates abruptly mid-commit (modeled by \texttt{SimulatedCrashError}, inheriting from \texttt{BaseException} to bypass in-process rollback handlers and discard all in-memory state), followed by a cold-start restart reading only durable disk state.
+\end{enumerate}
+
+\paragraph{Non-Goals.}
+SpecTx does not assume adversarial compromise of the host OS or storage medium, nor can it retroactively undo an \emph{irreversible} external action (such as sending an external email or wire transfer) once dispatched. Instead, SpecTx blocks irreversible tools by default unless explicitly permitted by policy, and records any committed irreversible step as explicit unrecoverable residue during crash recovery.
+
+\section{Typed Reversibility and Idempotency Contracts}
+\label{sec:contracts}
+
+To reason safely about heterogeneous tools, every tool $t$ registered in SpecTx's \texttt{ContractRegistry} must declare a typed \texttt{ToolContract}:
+\[
+  C(t) = (\text{adapter},\ \rho,\ \tau,\ \iota,\ k_{\text{idem}},\ t_{\text{comp}},\ \mu_{\text{comp}})
+\]
+where:
+\begin{itemize}
+  \item $\rho$ is the tool's \texttt{ReversibilityClass}, chosen from \texttt{reversible}, \texttt{compensable}, or \texttt{irreversible}.
+  \item $\tau$ is the ordered \texttt{SideEffectTier} with rank $\text{rank}(\tau) \in \{0,1,2,3\}$: \texttt{tier0\_read\_only} (0), \texttt{tier1\_local\_reversible} (1), \texttt{tier2\_external\_compensable} (2), and \texttt{tier3\_external\_irreversible} (3).
+  \item $\iota \in \{\text{true}, \text{false}\}$ and optional $k_{\text{idem}}$ specify whether the tool is idempotent and which argument carries its idempotency key.
+  \item $t_{\text{comp}}$ and $\mu_{\text{comp}}$ specify the inverse compensation tool and declarative mapping expressions (\texttt{result.<field>}, \texttt{args.<field>}, or \texttt{const:<value>}) used to construct compensation arguments from logged step inputs and live outputs.
+\end{itemize}
+
+\paragraph{Static Contract Admission.}
+Before allocating any WAL record or shadow sandbox, \texttt{ContractRegistry.validate\_plan} enforces five invariants:
+(1)~every tool in $P$ is registered;
+(2)~every step's tier satisfies $\text{rank}(\tau) \le \text{rank}(\tau_{\max})$;
+(3)~irreversible tools are rejected unless \texttt{allow\_irreversible=True};
+(4)~every \texttt{compensable} tool declares a registered $t_{\text{comp}}$ (while \texttt{irreversible} tools cannot claim one); and
+(5)~any tool declaring $k_{\text{idem}}$ receives a non-empty idempotency key.
+
+\paragraph{MCP Manifest Interoperability.}
+Contracts serialize cleanly to and from an MCP-compatible JSON manifest (\texttt{spectx-mcp-manifest/v1}) by attaching an \texttt{x-spectx} metadata object to each tool definition. Listing~\ref{lst:manifest} shows an excerpt from \texttt{examples/mcp\_manifest.json}.
+
+\begin{lstlisting}[caption={Typed MCP reversibility contract excerpt (\texttt{examples/mcp\_manifest.json}).},label={lst:manifest}]
+{
+  "name": "charge_payment",
+  "x-spectx": {
+    "adapter": "http",
+    "reversibility": "compensable",
+    "side_effect_tier": "tier2_external_compensable",
+    "idempotent": true,
+    "idempotency_key_field": "req_id",
+    "compensation_tool": "refund_payment",
+    "compensation_arg_map": {
+      "charge_id": "result.charge_id",
+      "reason": "const:saga_rollback"
+    }
+  }
+}
+\end{lstlisting}
+
+\section{Speculative Prepare-Verify-Commit (SPVC) Runtime}
+\label{sec:spvc}
+
+\subsection{Formal State Machine}
+SpecTx models each execution plan as a durable state machine persisted in SQLite WAL (Figure~\ref{fig:statemachine}).
+
+\begin{figure}[t]
+\centering
+\begin{tikzpicture}[
+  node distance=0.65cm and 0.9cm,
+  state/.style={rectangle, rounded corners=3pt, draw=accentblue, fill=codebg, thick, font=\scriptsize\ttfamily, minimum width=2.05cm, minimum height=0.52cm, align=center},
+  termok/.style={state, draw=accentgreen, fill=accentgreen!10},
+  termbad/.style={state, draw=accentred, fill=accentred!10},
+  arr/.style={-{Latex[length=2mm]}, semithick}
+]
+  \node[state] (prep) {PREPARING};
+  \node[state, below=of prep] (ver) {VERIFYING};
+  \node[state, below=of ver] (com) {COMMITTING};
+  \node[termok, below=of com] (done) {COMMITTED};
+
+  \node[state, right=1.15cm of ver] (abting) {ABORTING};
+  \node[termbad, right=1.15cm of prep] (abted) {ABORTED};
+
+  \node[state, right=1.15cm of com] (comping) {COMPENSATING};
+  \node[termok, right=1.15cm of done] (comped) {COMPENSATED};
+
+  \draw[arr] (prep) -- node[left, font=\tiny]{steps staged} (ver);
+  \draw[arr] (ver) -- node[left, font=\tiny]{invariants pass} (com);
+  \draw[arr] (com) -- node[left, font=\tiny]{all committed} (done);
+
+  \draw[arr] (prep) -- node[above, font=\tiny]{err/crash} (abted);
+  \draw[arr] (ver) -- node[above, font=\tiny]{fail} (abting);
+  \draw[arr] (abting) -- (abted);
+  \draw[arr] (com) -- node[above, font=\tiny]{fail/crash} (comping);
+  \draw[arr] (comping) -- node[right, font=\tiny]{ok} (comped);
+\end{tikzpicture}
+\caption{Formal SPVC transaction state machine persisted in the durable SQLite WAL. (A failed compensation transitions \texttt{COMPENSATING} to \texttt{COMPENSATION\_FAILED}.)}
+\label{fig:statemachine}
+\end{figure}
+
+Execution proceeds in four phases:
+\begin{enumerate}
+  \item \textbf{Phase 0 (Contract Admission)}: Validate every step against \texttt{ContractRegistry}. Violations fail fast before any WAL write or sandbox creation.
+  \item \textbf{Phase 1 (\texttt{PREPARING})}: Write the transaction record and \texttt{STAGED} step entries to WAL. Open CoW shadow sandboxes for all adapters referenced by the plan and execute every step strictly inside shadow state.
+  \item \textbf{Phase 2 (\texttt{VERIFYING})}: Evaluate all declarative post-conditions (\texttt{PostCondition}) across shadow DuckDB tables, shadow filesystem diffs/files, and staged HTTP request buffers. If any assertion fails, transition to \texttt{ABORTING} $\rightarrow$ \texttt{ABORTED} and discard all shadows---leaving production completely untouched.
+  \item \textbf{Phase 3 (\texttt{COMMITTING})}: Commit adapters in deterministic order: first dispatch staged external HTTP requests one by one (recording \texttt{DISPATCHED} $\rightarrow$ \texttt{COMMITTED} with live responses in WAL), then atomically swap the DuckDB shadow file, then atomically apply the filesystem shadow diff, and finally mark the transaction \texttt{COMMITTED}.
+\end{enumerate}
+
+\paragraph{Why HTTP Dispatches Before Local Shadow Swaps.}
+External HTTP endpoints are the most failure-prone participants (subject to timeouts and gateway errors). By dispatching staged HTTP steps first while local DB and filesystem changes still reside in shadows, any HTTP timeout aborts the local shadows with zero production impact while compensating only the already-dispatched HTTP steps.
+
+\subsection{Copy-on-Write Shadow Sandboxes}
+\begin{itemize}
+  \item \textbf{DuckDB Shadow (\texttt{DuckDBShadowSandbox})}: Checkpoints the production DuckDB~\cite{raasveldt2019duckdb} file, copies it into an isolated shadow directory, executes all SQL steps and verification queries on the shadow connection, and commits via checkpoint + same-filesystem atomic \texttt{os.replace}. Aborting simply closes the shadow connection and deletes the shadow directory.
+  \item \textbf{PostgreSQL Shadow (\texttt{PostgresShadowSandbox})}: Clones the production database via \texttt{CREATE DATABASE <shadow> WITH TEMPLATE <prod>}, executes speculative statements and SQL post-conditions on the clone, replays verified statements inside a single \texttt{BEGIN...COMMIT} block on production upon commit, and drops the clone via \texttt{DROP DATABASE ... WITH (FORCE)}.
+  \item \textbf{Filesystem / Git-Worktree Shadow (\texttt{FSShadowSandbox})}: Supports explicit strategy selection (\texttt{auto}, \texttt{git\_worktree}, \texttt{overlayfs}, \texttt{copy}). For Git repositories, it creates a detached worktree (\texttt{git worktree add --detach}), syncs any dirty baseline files, guards against path traversal, computes a structural \texttt{FSDiff} (\texttt{created}, \texttt{modified}, \texttt{deleted}), applies changed files via atomic temp-file \texttt{os.replace} on commit, and cleans up with \texttt{git worktree remove --force} followed by \texttt{git worktree prune}. Non-Git paths seamlessly fall back to isolated directory snapshots without requiring root privileges.
+  \item \textbf{Staged HTTP Adapter (\texttt{HttpShadowAdapter})}: Never touches the network during \texttt{PREPARING}. Instead, it validates the tool's idempotency key, appends a \texttt{StagedHttpRequest} to an in-memory buffer, and returns a dry-run preview. Pre-commit invariants inspect the full staged buffer (e.g., total payout cap, unique idempotency keys) before a single live request is sent.
+\end{itemize}
+
+\subsection{Durable WAL and Crash-Recovery Daemon}
+\texttt{WriteAheadLog} persists \texttt{transactions} and \texttt{tx\_steps} in SQLite configured with \texttt{PRAGMA journal\_mode=WAL}, \texttt{PRAGMA synchronous=FULL}, and \texttt{PRAGMA foreign\_keys=ON}. Every state transition is fsynced before returning.
+
+On cold start after a process crash, \texttt{RecoveryDaemon.recover\_all()} scans all non-terminal transactions:
+\begin{lstlisting}[caption={Cold-start crash-recovery algorithm in \texttt{RecoveryDaemon}.},label={lst:recovery}]
+for tx in wal.list_incomplete_transactions():
+  if tx.state in {PREPARING, VERIFYING}:
+    wal.transition(tx.tx_id, ABORTED)  # prod untouched
+    continue
+  wal.transition(tx.tx_id, COMPENSATING)
+  for step in reversed(wal.get_steps(tx.tx_id)):
+    if step.state not in {COMMITTED, DISPATCHED}:
+      continue
+    if step.reversibility == IRREVERSIBLE:
+      report.unrecoverable_residue.append(step.step_id)
+    elif step.reversibility == COMPENSABLE:
+      args = resolve_compensation_args(
+          registry.get(step.tool), step.args, step.result)
+      key = f"comp:{step.idempotency_key or step.step_id}"
+      dispatcher(step.compensation_tool, args, key)
+      wal.update_step(tx.tx_id, step.seq, COMPENSATED)
+  wal.transition(tx.tx_id,
+      COMPENSATION_FAILED if report.failed else COMPENSATED)
+\end{lstlisting}
+
+Because each compensated step is marked \texttt{COMPENSATED} in the WAL immediately upon success and every compensation call carries a deterministic \texttt{comp:<idempotency\_key>} header, recovery is \textbf{idempotent}: crashing again during recovery and restarting \texttt{RecoveryDaemon} safely resumes without duplicating compensations.
+
+\section{Implementation}
+\label{sec:impl}
+
+SpecTx is implemented as a standalone Python~3.11+ package (\texttt{src/spectx/}) with a single runtime dependency (\texttt{duckdb>=1.1.0}, using the standard library's \texttt{sqlite3} for WAL durability). Table~\ref{tab:impl} summarizes the codebase structure (2,137 LOC for the core runtime, 1,437 LOC for \textsc{Faulty-SideEffect-Bench}, and 1,016 LOC for 18 unit/integration tests; 4,590 LOC total).
+
+\begin{table}[t]
+\centering
+\caption{SpecTx package modules and lines of code (Python).}
+\label{tab:impl}
+\footnotesize
+\begin{tabular}{@{}lr@{}}
+\toprule
+Module (under \texttt{src/spectx/}) & LOC \\
+\midrule
+\texttt{contracts.py} (MCP contracts \& registry) & 372 \\
+\texttt{engine.py} (SPVC coordinator) & 373 \\
+\texttt{wal.py} (SQLite WAL \& \texttt{RecoveryDaemon}) & 432 \\
+\texttt{invariants.py} (pre-commit guards) & 165 \\
+\texttt{sandbox/duckdb\_shadow.py} & 131 \\
+\texttt{sandbox/postgres\_shadow.py} & 126 \\
+\texttt{sandbox/fs\_shadow.py} & 271 \\
+\texttt{sandbox/http\_shadow.py} & 192 \\
+\texttt{\_\_init\_\_.py}, \texttt{sandbox/\_\_init\_\_.py} & 75 \\
+\midrule
+\textbf{Core Runtime Total} & \textbf{2,137} \\
+\texttt{benchmarks/faulty\_side\_effect\_bench/} & 1,437 \\
+\texttt{tests/} (18 unit \& integration tests) & 1,016 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\texttt{src/spectx/invariants.py} provides reusable declarative guards: \texttt{row\_count\_bounds}, \texttt{conservation\_invariant}, \texttt{non\_negative\_column}, \texttt{json\_file\_schema\_check}, \texttt{file\_contains\_check}, \texttt{http\_budget\_guard}, and \texttt{http\_unique\_idempotency\_keys}.
+
+\section{Evaluation: \textsc{Faulty-SideEffect-Bench}}
+\label{sec:eval}
+
+\subsection{Experimental Methodology}
+We built \textsc{Faulty-SideEffect-Bench}, a deterministic evaluation harness (seed~42) generating \textbf{128 distinct multi-step workflows} across four domains (32 workflows per domain):
+\begin{enumerate}
+  \item \texttt{db\_transactional}: Multi-statement DuckDB account transfers and order inserts with conservation, non-negative balance, and row-count invariants.
+  \item \texttt{fs\_git\_refactor}: Multi-file code and JSON configuration migrations in real Git repositories with schema and version-alignment post-conditions.
+  \item \texttt{http\_saga\_pipeline}: Three-step external HTTP sagas (\texttt{reserve\_inventory} $\rightarrow$ \texttt{charge\_payment} $\rightarrow$ \texttt{create\_shipment}) with idempotency keys, budget caps, and inverse compensation endpoints.
+  \item \texttt{hybrid\_cross\_tier}: Five-step workflows combining DuckDB writes, Git-tracked JSON config updates, and two staged HTTP calls in a single plan.
+\end{enumerate}
+
+Within each domain, workflows are evenly split across four fault regimes (8 per domain per regime; 32 total per regime):
+(1)~\texttt{clean} (no faults);
+(2)~\texttt{mid\_run\_hallucination} (overdraft SQL, bad \texttt{DELETE}, corrupt JSON/missing schema keys, over-budget payment, or unauthorized irreversible call);
+(3)~\texttt{tool\_timeout} (25\% transient timeouts succeeding on retry~2, 75\% terminal timeouts); and
+(4)~\texttt{process\_crash} (\texttt{SimulatedCrashError} injected mid-commit, discarding in-memory coordinator state before cold-start recovery).
+
+We evaluate four baselines on the exact same 128 workflows (\textbf{512 executed runs} total) on Linux (Python~3.12.14, DuckDB~2.0.1, Git~2.47.3):
+\begin{itemize}
+  \item \texttt{Direct-Exec}: Eager direct execution against production with no shadow, retries, compensation, or WAL.
+  \item \texttt{Retry-Only}: Eager execution with up to two retries on \texttt{TimeoutError}.
+  \item \texttt{Naive-Saga}: Eager execution with an in-memory reverse compensation stack for compensable HTTP tools (lost upon process crash; no DB/FS shadow).
+  \item \texttt{SpecTx-SPVC}: Full SPVC runtime with typed contracts, CoW shadow dry-runs, pre-commit invariant verification, durable SQLite WAL, and cold-start \texttt{RecoveryDaemon}.
+\end{itemize}
+
+After every run, an independent ground-truth evaluator inspects the live production DuckDB database, live Git repository files, and stateful external HTTP resource ledger to compute:
+\textbf{Production Corruption Rate (PCR)},
+\textbf{Unrecoverable Residue Rate (URR)} over faulty runs,
+\textbf{Hallucination Interception Rate} (fraction of hallucinations caught with zero production mutations),
+\textbf{Clean-Run Speculation Latency} (p50/p95), and
+\textbf{Recovery Latency} (p50/p95/p99).
+
+\subsection{Overall Safety and Latency Results}
+
+\begin{table*}[t]
+\centering
+\caption{Overall safety and latency comparison on \textsc{Faulty-SideEffect-Bench} (128 workflows $\times$ 4 baselines = 512 real runs, seed=42).}
+\label{tab:overall-results}
+\footnotesize
+\begin{tabular}{@{}lrrrrrrr@{}}
+\toprule
+Baseline & PCR (\%) & URR (\%) & Halluc.\ Int.\ (\%) & Clean p50 (ms) & Clean p95 (ms) & Clean Overhead p50 & Rec.\ p50/p95 (ms) \\
+\midrule
+Direct-Exec & 75.0 & 100.0 & 0.0 & 17.61 & 53.52 & 0.00\,ms (0.0\%) & --- \\
+Retry-Only & 68.8 & 91.7 & 0.0 & 17.38 & 52.22 & -0.24\,ms (-1.4\%) & --- \\
+Naive-Saga & 68.8 & 91.7 & 0.0 & 17.13 & 52.13 & -0.49\,ms (-2.8\%) & 0.01 / 0.02 \\
+\textbf{SpecTx-SPVC} & \textbf{0.0} & \textbf{0.0} & \textbf{100.0} & \textbf{31.07} & \textbf{58.42} & \textbf{+13.46\,ms (+76.4\%)} & \textbf{2.27 / 50.82} \\
+\bottomrule
+\end{tabular}
+\end{table*}
+
+Table~\ref{tab:overall-results} and Figure~\ref{fig:corruption} present the headline results across all 512 runs. All four baselines achieve 100.0\% clean completion on fault-free workflows. Under faults, however, safety diverges sharply:
+\begin{itemize}
+  \item \texttt{Direct-Exec} corrupts production on \textbf{75.0\%} of all runs (100.0\% of faulty runs) with \textbf{100.0\%} URR.
+  \item \texttt{Retry-Only} recovers the 25\% transient timeouts, lowering overall PCR to \textbf{68.8\%} and URR to \textbf{91.7\%}, but fails completely on terminal timeouts, hallucinations, and crashes.
+  \item \texttt{Naive-Saga} cleanly compensates 100\% of pure-HTTP timeouts (reducing its \texttt{http\_saga\_pipeline} PCR to 50.0\%, Figure~\ref{fig:domain}), but still suffers \textbf{68.8\%} overall PCR and \textbf{91.7\%} URR because it lacks pre-commit shadow verification for hallucinations, cannot roll back already-committed local DB/FS mutations in hybrid workflows, and loses its in-memory compensation stack on process crashes.
+  \item \texttt{SpecTx-SPVC} achieves \textbf{0.0\% PCR}, \textbf{0.0\% URR}, and \textbf{100.0\% pre-mutation hallucination interception} across every domain and fault regime (Table~\ref{tab:regime-pcr}).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Production Corruption Rate (PCR, \%) by fault regime across all four baselines (32 workflows per regime).}
+\label{tab:regime-pcr}
+\small
+\begin{tabular}{lrrrr}
+\toprule
+Baseline & Clean & Halluc. & Timeout & Crash \\
+\midrule
+Direct-Exec & 0.0 & 100.0 & 100.0 & 100.0 \\
+Retry-Only & 0.0 & 100.0 & 75.0 & 100.0 \\
+Naive-Saga & 0.0 & 100.0 & 75.0 & 100.0 \\
+\textbf{SpecTx-SPVC} & \textbf{0.0} & \textbf{0.0} & \textbf{0.0} & \textbf{0.0} \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig1_corruption_residue.pdf}
+  \caption{(a)~Production Corruption Rate (PCR) by fault regime and (b)~overall PCR and faulty-run Unrecoverable Residue Rate (URR) across 512 runs of \textsc{Faulty-SideEffect-Bench}.}
+  \label{fig:corruption}
+\end{figure*}
+
+\subsection{Speculation Overhead and Recovery Latency}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig2_latency_overhead.pdf}
+  \caption{(a)~Clean-run latency (p50 with p95 error bars) comparing \texttt{Direct-Exec} and \texttt{SpecTx-SPVC} by domain; (b)~\texttt{SpecTx-SPVC} abort and crash-recovery latency distributions across domains.}
+  \label{fig:latency}
+\end{figure*}
+
+Figure~\ref{fig:latency} breaks down clean-run latency and recovery latency by domain:
+\begin{itemize}
+  \item \textbf{DB Transactional}: \texttt{SpecTx-SPVC} median clean latency is \textbf{46.05\,ms} (p95 50.15\,ms) versus \texttt{Direct-Exec}'s \textbf{51.49\,ms} (p95 53.92\,ms). Batching multiple SQL statements onto a single shadow DuckDB connection followed by one atomic file swap slightly outperforms opening and closing the production database per tool step.
+  \item \textbf{FS / Git Refactor}: \texttt{SpecTx-SPVC} incurs \textbf{15.70\,ms} median clean latency (p95 17.50\,ms) versus \textbf{0.19\,ms} for direct file writes, dominated by spawning \texttt{git worktree add/remove/prune}.
+  \item \textbf{HTTP Saga}: \texttt{SpecTx-SPVC} adds \textbf{3.88\,ms} median clean latency (p95 5.15\,ms) versus \textbf{0.02\,ms} for direct in-memory transport calls, reflecting durable SQLite WAL fsyncs (\texttt{synchronous=FULL}).
+  \item \textbf{Hybrid Cross-Tier}: Combining all three adapters yields \textbf{58.11\,ms} median (p95 61.73\,ms) versus \textbf{35.78\,ms} for \texttt{Direct-Exec}.
+\end{itemize}
+
+Across all 32 clean workflows, \texttt{SpecTx-SPVC} adds \textbf{+13.46\,ms} at median (+76.4\% relative to local in-process baselines) and \textbf{+4.90\,ms} at p95 (58.42\,ms vs.\ 53.52\,ms). In real agent deployments where a single LLM reasoning turn takes 500--3,000\,ms, a 13.5\,ms transactional safety overhead represents less than 1--3\% of end-to-end turn latency.
+
+On faulty runs, \texttt{SpecTx-SPVC} achieves a \textbf{2.27\,ms} median recovery latency (p95 50.82\,ms, p99 52.63\,ms). Notably, cold-start crash recovery (\texttt{process\_crash}) completes in a median of \textbf{1.49\,ms}, while \texttt{tool\_timeout} recovery completes in \textbf{6.84\,ms} median; the higher tail (50.82\,ms p95) comes from \texttt{mid\_run\_hallucination} runs in DuckDB/hybrid domains where the reported abort time includes full shadow preparation and invariant evaluation prior to discard.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=0.96\textwidth]{figures/fig3_domain_breakdown.pdf}
+  \caption{(a)~PCR breakdown across the four workflow domains and (b)~pre-mutation hallucination interception rate by domain.}
+  \label{fig:domain}
+\end{figure*}
+
+\section{Discussion, Limitations, and Threats to Validity}
+\label{sec:limitations}
+
+\paragraph{Irreversible External Actions.}
+No runtime can roll back an external side effect that physically lacks an inverse (e.g., an outbound email or settled bank wire). SpecTx mitigates this by blocking \texttt{tier3\_external\_irreversible} tools by default and requiring explicit policy opt-in; when permitted, any committed irreversible step interrupted by a crash is surfaced in \texttt{RecoveryReport.unrecoverable\_residue} for operator remediation.
+
+\paragraph{Concurrent External Writers and Shadow Drift.}
+Copy-on-write shadow sandboxes provide snapshot isolation relative to the state observed at \texttt{begin()}. If an external writer mutates the production DuckDB file or Git repository concurrently while a speculative plan is preparing, an atomic swap could overwrite concurrent edits. Extending SpecTx with optimistic concurrency control (e.g., comparing production file/commit hashes or PostgreSQL serializable version checks immediately before commit) is straightforward future work.
+
+\paragraph{Benchmark Scope.}
+\textsc{Faulty-SideEffect-Bench} executes real DuckDB databases, real Git repositories, and real SQLite fsynced WALs, while using a deterministic stateful \texttt{MockHttpTransport} for external HTTP endpoints to ensure reproducibility and zero external flakiness. Live network latencies and third-party API rate limits will shift absolute HTTP timings, though the safety invariants (0\% PCR, 0\% URR, 100\% pre-mutation interception) depend on protocol ordering rather than network RTT.
+
+\section{Related Work}
+\label{sec:related}
+
+\paragraph{Transactions, WAL, and Sagas.}
+Classic database transaction theory~\cite{gray1978notes}, two-phase commit~\cite{lampson1979crash}, and ARIES write-ahead logging~\cite{mohan1992aries} established the foundations for atomic durability within storage engines. Garcia-Molina and Salem~\cite{garciamolina1987sagas} introduced Sagas to decompose long-lived transactions into compensable sub-transactions, and Helland~\cite{helland2007life} argued for idempotent, entity-scoped messaging beyond distributed two-phase locks. SpecTx adapts these principles to heterogeneous AI agent tool plans by combining CoW shadow isolation for local stores with WAL-backed idempotent sagas for external APIs.
+
+\paragraph{Speculative Execution in Systems.}
+Speculator~\cite{nightingale2005speculator} demonstrated that speculative execution over copy-on-write state can mask distributed file-system latency while rolling back cleanly on mis-speculation. SpecTx applies speculative isolation to a different hazard: shielding production databases, repositories, and external APIs from probabilistic LLM planner hallucinations before verification.
+
+\paragraph{Tool-Using AI Agents.}
+ReAct~\cite{yao2023react} and Toolformer~\cite{schick2023toolformer} popularized interleaving language-model reasoning with external tool invocations. However, standard agent frameworks lack typed reversibility contracts, multi-adapter CoW dry-runs, and crash-durable compensation logs---the exact systems gap addressed by SpecTx.
+
+\section{Conclusion}
+\label{sec:conclusion}
+
+Side-effecting AI agents cannot rely on eager tool dispatch when mid-run hallucinations, tool timeouts, and process crashes are routine operational realities. We presented \textbf{SpecTx}, a Speculative Prepare-Verify-Commit runtime that unifies typed MCP reversibility contracts, copy-on-write shadow sandboxes (DuckDB, PostgreSQL, Git-worktree/filesystem, and staged HTTP), pre-commit invariant verification, and a durable SQLite WAL with a cold-start saga \texttt{RecoveryDaemon}. On \textsc{Faulty-SideEffect-Bench} (512 real runs), SpecTx eliminates production corruption (0.0\% PCR) and unrecoverable residue (0.0\% URR) while intercepting 100.0\% of mid-run hallucinations before any production mutation, at a median clean-run overhead of just 13.46\,ms and 2.27\,ms median recovery latency.
+
+\bibliographystyle{plain}
+\bibliography{references}
+
+\end{document}
